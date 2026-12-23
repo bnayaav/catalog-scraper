@@ -1025,7 +1025,18 @@ function fetchSemicomDetailsInPage(urls) {
         (tr.querySelector('th')?.textContent || '').replace(/\s+/g, ' ').trim(),
         (tr.querySelector('td')?.textContent || '').replace(/\s+/g, ' ').trim(),
       ]).filter(([k, v]) => k && v);
-      return { ok: true, description: descEl ? clean(descEl).trim().slice(0, 5000) : '', specs };
+      // כל תמונות המוצר בגודל מלא (הגלריה של Magento)
+      let gallery = [];
+      for (const s of doc.querySelectorAll('script[type="text/x-magento-init"]')) {
+        if (!s.textContent.includes('mage/gallery/gallery')) continue;
+        try {
+          const find = (o) => { for (const k in o) { if (k === 'mage/gallery/gallery') return o[k]; if (o[k] && typeof o[k] === 'object') { const r = find(o[k]); if (r) return r; } } return null; };
+          gallery = (find(JSON.parse(s.textContent))?.data || []).filter((g) => g.type === 'image' && g.full && !/placeholder/i.test(g.full))
+            .sort((a, b) => Number(b.isMain) - Number(a.isMain)).map((g) => g.full).slice(0, 5);
+        } catch { /* גלריה לא תקינה – ממשיכים בלי */ }
+        break;
+      }
+      return { ok: true, gallery, description: descEl ? clean(descEl).trim().slice(0, 5000) : '', specs };
     } catch (e) { return { ok: false, status: String(e.message || e) }; }
   };
   return (async () => {
@@ -1044,7 +1055,7 @@ function fetchSemicomDetailsInPage(urls) {
 
 async function addSemicomDetails(page, products, existing) {
   const now = Date.now();
-  const known = new Map(existing.filter((p) => p.supplier === 'Semicom' && p.detailAt).map((p) => [productKey(p), p]));
+  const known = new Map(existing.filter((p) => p.supplier === 'Semicom' && p.detailAt && Array.isArray(p.gallery)).map((p) => [productKey(p), p]));
   const todo = products.filter((p) => {
     const old = known.get(productKey(p));
     return p.url && !(old && now - Date.parse(old.detailAt) < SEMICOM_DETAIL_MAX_AGE_MS);
@@ -1062,6 +1073,7 @@ async function addSemicomDetails(page, products, existing) {
       if (!d || !d.ok) { failed++; return; } // נשאר מה שכבר שמור ב-KV
       p.description = d.description;
       p.specs = d.specs;
+      p.gallery = d.gallery;
       p.detailAt = new Date().toISOString();
       done++; okInBatch++;
     });
@@ -1073,6 +1085,66 @@ async function addSemicomDetails(page, products, existing) {
     if (i && (i / SEMICOM_DETAIL_BATCH) % 10 === 0) console.log(`    📝 ${i + batch.length}/${todo.length}`);
   }
   console.log(`  ✅ Semicom פרטים: ${done} נמשכו, ${failed} נכשלו`);
+}
+
+// ── תמונות סמיקום לאתר ──
+// שרת הניהול חסום בסמיקום, ולכן המחשב הזה מוריד כל תמונה ושולח אותה אליו, והוא
+// מעלה אותה לאחסון של החנות. מפתח החתימה נוצר בשרת ונקרא כאן מה-KV המשותף.
+const ADMIN_URL = (process.env.ADMIN_URL || 'https://comphone-admin-production.up.railway.app').replace(/\/+$/, '');
+const imageKey = (u) => String(u || '').replace(/^.*\/media\/catalog\/product\//, '').replace(/^cache\/[0-9a-f]+\//, '');
+
+async function kvRead(key) {
+  const r = await fetch(`https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${CF_KV_NAMESPACE}/values/${key}`, { headers: { Authorization: `Bearer ${CF_API_TOKEN}` } });
+  if (!r.ok) return null;
+  const t = await r.text();
+  try { return JSON.parse(t); } catch { return t; }
+}
+
+async function uploadSemicomImages(products, budgetMs = 100 * 60 * 1000) {
+  const secret = String(await kvRead('semicom_img_key') || '');
+  if (secret.length < 32) { console.log('🖼️  אין מפתח העלאת תמונות ב-KV, מדלג'); return; }
+  const done = (await kvRead('semicom_img_map')) || {};
+  const seen = new Set();
+  const jobs = [];
+  // קודם התמונה הראשית של כל המוצרים, ואז התמונות הנוספות
+  for (let i = 0; i < 5; i++) for (const p of products) {
+    const u = (p.gallery || [])[i], k = imageKey(u);
+    if (!u || done[k] || seen.has(k) || p.stock === 'אזל') continue;
+    seen.add(k); jobs.push({ u, k });
+  }
+  console.log(`🖼️  תמונות סמיקום: ${jobs.length} להעלאה, ${Object.keys(done).length} כבר באתר`);
+  if (!jobs.length) return;
+  const end = Date.now() + budgetMs;
+  const browser = await puppeteer.launch({ headless: 'new', args: ['--no-sandbox', '--disable-setuid-sandbox'] });
+  let ok = 0, bad = 0, streak = 0;
+  try {
+    const page = await browser.newPage();
+    await page.goto('https://www.semicom.co.il/', { waitUntil: 'domcontentloaded', timeout: 60000 });
+    let next = 0;
+    const worker = async () => {
+      while (next < jobs.length && Date.now() < end && streak < 15) {
+        const j = jobs[next++];
+        try {
+          const b64 = await page.evaluate(async (u) => {
+            const r = await fetch(u, { signal: AbortSignal.timeout(20000) });
+            if (!r.ok || !/^image\//.test(r.headers.get('content-type') || '')) throw new Error('image ' + r.status);
+            const b = new Uint8Array(await r.arrayBuffer());
+            let s = ''; for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode(...b.subarray(i, i + 32768));
+            return btoa(s);
+          }, j.u);
+          const buf = Buffer.from(b64, 'base64');
+          const ts = String(Date.now());
+          const sig = crypto.createHmac('sha256', secret).update(`${ts}.${j.k}.${crypto.createHash('sha256').update(buf).digest('hex')}`).digest('hex');
+          const r = await fetch(`${ADMIN_URL}/api/semicom/image?k=${encodeURIComponent(j.k)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream', 'x-ts': ts, 'x-sig': sig }, body: buf, signal: AbortSignal.timeout(90000) });
+          if (!r.ok) throw new Error('שרת ' + r.status + ' ' + (await r.text()).slice(0, 120));
+          ok++; streak = 0;
+          if (ok % 100 === 0) console.log(`    🖼️  ${ok}/${jobs.length}`);
+        } catch (e) { bad++; streak++; if (bad <= 5) console.error('    ⚠️ תמונה:', j.k, e.message); }
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+  } finally { await browser.close(); }
+  console.log(`  ✅ תמונות: ${ok} הועלו, ${bad} נכשלו, ${jobs.length - ok - bad} לריצה הבאה`);
 }
 
 async function scrapeSemicom(page, existing = []) {
@@ -1247,7 +1319,7 @@ async function loadExistingCatalog() {
   return parts.flat();
 }
 
-async function saveToKV(newProducts) {
+async function saveToKV(newProducts, { keepPrevPrice = false } = {}) {
   console.log(`\n💾 Merging ${newProducts.length} scraped products with existing KV...`);
   const baseUrl = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${CF_KV_NAMESPACE}/values`;
   const headers = { 'Authorization': `Bearer ${CF_API_TOKEN}`, 'Content-Type': 'application/json' };
@@ -1276,7 +1348,8 @@ async function saveToKV(newProducts) {
 
     const found = newByKey.get(productKey(p));
     if (found) {
-      return { ...p, ...found }; // עדכן מחיר ומלאי
+      // prevPriceNum: המחיר בסריקה הקודמת, כדי שהסנכרון יזהה קפיצה חשודה
+      return { ...p, ...found, prevPriceNum: keepPrevPrice ? p.prevPriceNum : p.priceNum };
     } else {
       return { ...p, stock: 'אזל' }; // לא נמצא בסריקה = אזל
     }
@@ -1335,6 +1408,7 @@ async function main() {
   });
 
   const allProducts = [];
+  let detailsOnly = false;
 
   try {
     const page = await browser.newPage();
@@ -1372,6 +1446,15 @@ async function main() {
       allProducts.push(...semicom);
     }
 
+    // רק תיאור, מפרט ותמונות למוצרים שכבר בקטלוג, בלי סריקת קטגוריות (מהיר)
+    if (ONLY.includes('semicom-details')) {
+      const list = (await loadExistingCatalog()).filter((p) => p.supplier === 'Semicom' && p.stock !== 'אזל').map((p) => ({ ...p }));
+      await page.goto('https://www.semicom.co.il/', { waitUntil: 'domcontentloaded', timeout: 60000 });
+      await addSemicomDetails(page, list, list.map((p) => ({ ...p })));
+      detailsOnly = true;
+      allProducts.push(...list);
+    }
+
     if (shouldRun('cms')) {
       const cms = await scrapeCMS(page);
       allProducts.push(...cms);
@@ -1403,7 +1486,14 @@ async function main() {
   console.log(`\n📦 Total unique products: ${unique.length}`);
 
   // Save to KV
-  await saveToKV(unique);
+  await saveToKV(unique, { keepPrevPrice: detailsOnly });
+
+  // אחרי השמירה, כדי שתקלה בתמונות לא תעכב מחירים
+  const semicomNow = unique.some((p) => p.supplier === 'Semicom');
+  if (semicomNow) {
+    try { await uploadSemicomImages((await loadExistingCatalog()).filter((p) => p.supplier === 'Semicom')); }
+    catch (e) { console.error('⚠️ העלאת תמונות סמיקום:', e.message); }
+  }
 
   console.log('✅ Scrape complete!');
 }
