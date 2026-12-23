@@ -918,7 +918,9 @@ async function scrapeSemicomCategory(page, categoryUrl, categoryName, diagnostic
         // עם פסיק (זה לא באמת מבטיח עדיפות; זה לוקח את מה שמופיע ראשון
         // ב-HTML מבין כל האפשרויות, לא בהכרח את הרלוונטי ביותר).
         const linkEl = card.querySelector('.product-item-name a.product-item-link') || card.querySelector('a.product-item-link');
-        const priceEl = card.querySelector('.price-wrapper[data-price-amount]') || card.querySelector('[data-price-amount]');
+        // finalPrice = המחיר בפועל. במבצע יש גם oldPrice, ואסור לקחת אותו.
+        const priceEl = card.querySelector('[data-price-type="finalPrice"][data-price-amount]')
+          || card.querySelector('.price-wrapper[data-price-amount]') || card.querySelector('[data-price-amount]');
         // חיפוש נפרד ומודרג — לא querySelector משולב עם פסיק, כי זה לא באמת
         // מבטיח עדיפות ל-product-image-photo. לוגו מותג שמופיע קודם ב-HTML
         // (לפני תמונת המוצר עצמה) "זוכה" בטעות אם משתמשים בסלקטור משולב.
@@ -961,6 +963,7 @@ async function scrapeSemicomCategory(page, categoryUrl, categoryName, diagnostic
         stock: 'זמין',
         category: categoryName,
         sku: item.sku,
+        scrapedAt: new Date().toISOString(),
         ...extractSpecs(item.title),
       });
     }
@@ -982,7 +985,97 @@ async function scrapeSemicomCategory(page, categoryUrl, categoryName, diagnostic
   return products;
 }
 
-async function scrapeSemicom(page) {
+// ── תיאור + מפרט מדף המוצר ──
+// דף הקטגוריה מכיל רק שם/מחיר/תמונה. התיאור (#description) והמפרט
+// (#product-attribute-specs-table) נמצאים בדף המוצר עצמו. מושכים אותם
+// ב-fetch מתוך הדפדפן (אותו origin ועוגיות) — בלי לטעון דף מלא לכל מוצר.
+const SEMICOM_DETAIL_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000; // רענון תיאור כל שבועיים
+const SEMICOM_DETAIL_BATCH = 24;
+
+function fetchSemicomDetailsInPage(urls) {
+  const KEEP = new Set(['UL', 'OL', 'LI', 'P', 'BR', 'B', 'STRONG', 'EM', 'I', 'U', 'H2', 'H3', 'H4',
+    'TABLE', 'TBODY', 'THEAD', 'TR', 'TD', 'TH']);
+  const DROP = new Set(['SCRIPT', 'STYLE', 'IFRAME', 'FORM', 'IMG', 'VIDEO', 'BUTTON', 'INPUT', 'SVG', 'NOSCRIPT']);
+  const escHtml = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  // משאיר רק תגיות עיצוב בסיסיות, בלי שום מאפיין (קישורים, style, class)
+  const clean = (node) => {
+    let out = '';
+    for (const n of node.childNodes) {
+      if (n.nodeType === 3) { out += escHtml(n.textContent.replace(/\s+/g, ' ')); continue; }
+      if (n.nodeType !== 1) continue;
+      const tag = n.tagName.toUpperCase();
+      if (DROP.has(tag)) continue;
+      if (tag === 'BR') { out += '<br>'; continue; }
+      const inner = clean(n);
+      if (!inner.trim()) continue;
+      if (KEEP.has(tag)) out += `<${tag.toLowerCase()}>${inner}</${tag.toLowerCase()}>`;
+      else out += tag === 'DIV' ? inner + '<br>' : inner;
+    }
+    return out;
+  };
+  const one = async (url) => {
+    try {
+      const r = await fetch(url, { credentials: 'include', signal: AbortSignal.timeout(20000) });
+      if (!r.ok) return { ok: false, status: r.status };
+      const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      if (!doc.querySelector('.product-info-main, .product.data.items')) return { ok: false, status: 'not-product' };
+      const descEl = doc.querySelector('#description .product.attribute.description .value')
+        || doc.querySelector('.product.attribute.description .value') || doc.querySelector('#description');
+      const specs = [...doc.querySelectorAll('#product-attribute-specs-table tr')].map((tr) => [
+        (tr.querySelector('th')?.textContent || '').replace(/\s+/g, ' ').trim(),
+        (tr.querySelector('td')?.textContent || '').replace(/\s+/g, ' ').trim(),
+      ]).filter(([k, v]) => k && v);
+      return { ok: true, description: descEl ? clean(descEl).trim().slice(0, 5000) : '', specs };
+    } catch (e) { return { ok: false, status: String(e.message || e) }; }
+  };
+  return (async () => {
+    const out = new Array(urls.length);
+    let next = 0;
+    await Promise.all([0, 1, 2].map(async () => {
+      while (next < urls.length) {
+        const i = next++;
+        out[i] = await one(urls[i]);
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }));
+    return out;
+  })();
+}
+
+async function addSemicomDetails(page, products, existing) {
+  const now = Date.now();
+  const known = new Map(existing.filter((p) => p.supplier === 'Semicom' && p.detailAt).map((p) => [productKey(p), p]));
+  const todo = products.filter((p) => {
+    const old = known.get(productKey(p));
+    return p.url && !(old && now - Date.parse(old.detailAt) < SEMICOM_DETAIL_MAX_AGE_MS);
+  });
+  console.log(`  📝 Semicom: מושך תיאור ומפרט ל-${todo.length} מוצרים (${products.length - todo.length} כבר עדכניים)`);
+  let done = 0, failed = 0, badBatches = 0;
+  for (let i = 0; i < todo.length; i += SEMICOM_DETAIL_BATCH) {
+    const batch = todo.slice(i, i + SEMICOM_DETAIL_BATCH);
+    let res = [];
+    try { res = await page.evaluate(fetchSemicomDetailsInPage, batch.map((p) => p.url)); }
+    catch (e) { console.error('    ⚠️ Semicom פרטים:', e.message); }
+    let okInBatch = 0;
+    batch.forEach((p, k) => {
+      const d = res[k];
+      if (!d || !d.ok) { failed++; return; } // נשאר מה שכבר שמור ב-KV
+      p.description = d.description;
+      p.specs = d.specs;
+      p.detailAt = new Date().toISOString();
+      done++; okInBatch++;
+    });
+    if (!okInBatch) {
+      console.error('    ⚠️ Semicom פרטים: אצווה שלמה נכשלה, סיבה:', res[0]?.status ?? 'אין תשובה');
+      if (++badBatches >= 3) { console.error('    ⛔ עוצר משיכת פרטים (כנראה חסימה). השאר יושלם בריצה הבאה.'); break; }
+      await sleep(15000);
+    } else badBatches = 0;
+    if (i && (i / SEMICOM_DETAIL_BATCH) % 10 === 0) console.log(`    📝 ${i + batch.length}/${todo.length}`);
+  }
+  console.log(`  ✅ Semicom פרטים: ${done} נמשכו, ${failed} נכשלו`);
+}
+
+async function scrapeSemicom(page, existing = []) {
   console.log('🔍 Scraping Semicom (כל האתר, לפי קטגוריות)...');
   const allProducts = [];
   const categories = SEMICOM_CATEGORIES;
@@ -1013,6 +1106,9 @@ async function scrapeSemicom(page) {
   });
 
   console.log(`  ✅ Semicom: ${unique.length} מוצרים ייחודיים מתוך ${categories.length} קטגוריות`);
+  // כשל כאן לא פוגע במחירים שכבר נסרקו
+  try { if (unique.length) await addSemicomDetails(page, unique, existing); }
+  catch (e) { console.error('  ⚠️ Semicom פרטים:', e.message); }
   return unique;
 }
 
@@ -1134,6 +1230,23 @@ async function scrapeHareli(page) {
 }
 
 
+// זהות מוצר. בסמיקום יש מוצרים שונים עם שם זהה לגמרי (למשל שני
+// "בלנדר חשמלי 600W" במחירים שונים), ולכן שם מזהים לפי מק"ט.
+function productKey(p) {
+  return p.supplier === 'Semicom' && p.sku
+    ? `Semicom:sku:${String(p.sku).trim().toLowerCase()}`
+    : `${p.supplier}:${p.title}`;
+}
+
+async function loadExistingCatalog() {
+  const baseUrl = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${CF_KV_NAMESPACE}/values`;
+  const parts = await Promise.all(['catalog_1', 'catalog_2'].map(async (k) => {
+    const r = await fetch(`${baseUrl}/${k}`, { headers: { 'Authorization': `Bearer ${CF_API_TOKEN}` } });
+    return r.ok ? r.json() : [];
+  }));
+  return parts.flat();
+}
+
 async function saveToKV(newProducts) {
   console.log(`\n💾 Merging ${newProducts.length} scraped products with existing KV...`);
   const baseUrl = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${CF_KV_NAMESPACE}/values`;
@@ -1153,12 +1266,15 @@ async function saveToKV(newProducts) {
   const scrapedSuppliers = [...new Set(newProducts.map(p => p.supplier))];
   console.log('  Scraped suppliers:', scrapedSuppliers);
 
+  const newByKey = new Map();
+  for (const np of newProducts) if (!newByKey.has(productKey(np))) newByKey.set(productKey(np), np);
+
   // Merge: update existing, mark missing as אזל
   const merged = existing.map(p => {
     // Only update stock for suppliers that were scraped
     if (!scrapedSuppliers.includes(p.supplier)) return p;
 
-    const found = newProducts.find(np => np.title === p.title && np.supplier === p.supplier);
+    const found = newByKey.get(productKey(p));
     if (found) {
       return { ...p, ...found }; // עדכן מחיר ומלאי
     } else {
@@ -1167,9 +1283,10 @@ async function saveToKV(newProducts) {
   });
 
   // Add brand new products
+  const mergedKeys = new Set(merged.map(productKey));
   for (const np of newProducts) {
-    const exists = merged.find(p => p.title === np.title && p.supplier === np.supplier);
-    if (!exists) merged.push(np);
+    const key = productKey(np);
+    if (!mergedKeys.has(key)) { merged.push(np); mergedKeys.add(key); }
   }
 
   console.log(`  Merged: ${merged.length} products (${merged.filter(p=>p.stock==='אזל').length} אזל)`);
@@ -1251,7 +1368,7 @@ async function main() {
     }
 
     if (shouldRun('semicom')) {
-      const semicom = await scrapeSemicom(page);
+      const semicom = await scrapeSemicom(page, await loadExistingCatalog().catch(() => []));
       allProducts.push(...semicom);
     }
 
@@ -1274,10 +1391,10 @@ async function main() {
     await browser.close();
   }
 
-  // Remove duplicates (by title+supplier)
+  // Remove duplicates (ראו productKey)
   const seen = new Set();
   const unique = allProducts.filter(p => {
-    const key = `${p.supplier}:${p.title}`;
+    const key = productKey(p);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
