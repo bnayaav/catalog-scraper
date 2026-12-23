@@ -10,6 +10,10 @@ on:
         required: false
         default: ''
 
+permissions:
+  contents: read
+  actions: write # לשלב keepalive
+
 jobs:
   scrape:
     # רץ על ה-runner העצמאי (DESKTOP-T24MMUB) ולא על GitHub cloud runners:
@@ -47,10 +51,23 @@ jobs:
           ATOMIC_PASS: ${{ secrets.ATOMIC_PASS }}
           CMS_USER: ${{ secrets.CMS_USER }}
           CMS_PASS: ${{ secrets.CMS_PASS }}
+          # R2: אחסון תמונות סמיקום (בלי זה iStores לא מצליח להוריד אותן)
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           # Samsung: קובץ מקומי, אין צורך בהתחברות/סודות
           # ריצה סלקטיבית — ריק כברירת מחדל בריצה המתוזמנת (מריץ הכול)
           ONLY_SUPPLIERS: ${{ github.event.inputs.only_suppliers }}
         run: node scraper.js
+
+      # GitHub מכבה תזמון אחרי 60 יום בלי commit (כך הסורק נעצר ב-1.11.2026).
+      # הפעלה מחדש בכל ריצה מאפסת את הספירה.
+      - name: Keep schedule alive
+        if: always()
+        continue-on-error: true
+        shell: powershell
+        run: |
+          Invoke-RestMethod -Method Put -Uri "https://api.github.com/repos/${{ github.repository }}/actions/workflows/daily-scrape.yml/enable" -Headers @{ Authorization = "Bearer ${{ github.token }}"; Accept = "application/vnd.github+json" }
 
       - name: Notify on failure
         if: failure()
