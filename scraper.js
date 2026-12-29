@@ -940,12 +940,17 @@ async function scrapeSemicomCategory(page, categoryUrl, categoryName, diagnostic
           priceAmount: priceEl?.getAttribute('data-price-amount') || '',
           img,
           sku: skuEl?.textContent?.trim() || '',
+          // מלאי: מוצר שאזל נשאר ברשימה עם תג .stock.unavailable ("OUT OF STOCK") ובלי
+          // כפתור הוספה לסל (אומת מול האתר, 29.12.2026). בלי הקריאה הזו כל מה שמופיע
+          // ברשימה נשמר כזמין, והאתר שלנו מכר מוצרים שאין בסמיקום.
+          out: !!card.querySelector('.stock.unavailable')
+            || /out\s*of\s*stock|אזל|לא במלאי|חסר במלאי/i.test(card.querySelector('.stock-badge-wrapper')?.textContent || ''),
         };
       }).filter(p => p.title);
     });
 
     const withImg = items.filter(p => p.img).length;
-    console.log(`    Semicom "${categoryName}" עמוד ${pageNum}: ${items.length} מוצרים (${withImg} עם תמונה)`);
+    console.log(`    Semicom "${categoryName}" עמוד ${pageNum}: ${items.length} מוצרים (${withImg} עם תמונה, ${items.filter(p => p.out).length} אזלו)`);
     if (items.length === 0) break;
 
     for (const item of items) {
@@ -960,7 +965,7 @@ async function scrapeSemicomCategory(page, categoryUrl, categoryName, diagnostic
         type: detectType(item.title),
         supplier: 'Semicom',
         brand: detectBrand(item.title),
-        stock: 'זמין',
+        stock: item.out ? 'אזל' : 'זמין',
         category: categoryName,
         sku: item.sku,
         scrapedAt: new Date().toISOString(),
@@ -1177,7 +1182,7 @@ async function scrapeSemicom(page, existing = []) {
     return true;
   });
 
-  console.log(`  ✅ Semicom: ${unique.length} מוצרים ייחודיים מתוך ${categories.length} קטגוריות`);
+  console.log(`  ✅ Semicom: ${unique.length} מוצרים ייחודיים מתוך ${categories.length} קטגוריות, מהם ${unique.filter(p => p.stock === 'אזל').length} אזלו אצל הספק`);
   // כשל כאן לא פוגע במחירים שכבר נסרקו
   try { if (unique.length) await addSemicomDetails(page, unique, existing); }
   catch (e) { console.error('  ⚠️ Semicom פרטים:', e.message); }
@@ -1487,6 +1492,19 @@ async function main() {
 
   // Save to KV
   await saveToKV(unique, { keepPrevPrice: detailsOnly });
+
+  // סריקת מלאי ומחירים מלאה של סמיקום הסתיימה ונשמרה: מסמנים זאת במפתח קטן, ושרת
+  // הניהול מסנכרן את החנות מיד כשהוא רואה אותו, במקום לחכות לשעה הקבועה של מחר.
+  const semicomScanned = shouldRun('semicom') ? unique.filter((p) => p.supplier === 'Semicom') : [];
+  if (semicomScanned.length) {
+    try {
+      const r = await fetch(`https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${CF_KV_NAMESPACE}/values/semicom_scan`, {
+        method: 'PUT', headers: { Authorization: `Bearer ${CF_API_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ at: new Date().toISOString(), total: semicomScanned.length, out: semicomScanned.filter((p) => p.stock === 'אזל').length }),
+      });
+      if (!r.ok) throw new Error('KV ' + r.status);
+    } catch (e) { console.error('⚠️ סימון סיום סריקת סמיקום:', e.message); }
+  }
 
   // אחרי השמירה, כדי שתקלה בתמונות לא תעכב מחירים
   const semicomNow = unique.some((p) => p.supplier === 'Semicom');
